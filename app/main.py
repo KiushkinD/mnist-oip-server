@@ -3,8 +3,11 @@
 Spec: https://github.com/kserve/open-inference-protocol
 """
 
+import asyncio
 import logging
 import os
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Annotated, Any
 
 from fastapi import FastAPI, Path, Request
@@ -13,18 +16,45 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
 from starlette.exceptions import HTTPException
 
-from app.model import FP32_MAX, InvalidTensor, Model
+from app.features import CameraFeatures, FeatureStoreError, UnknownCamera
+from app.model import FP32_MAX, INPUT, OUTPUT, InvalidTensor, Model
 
 SERVER_NAME = "mnist-oip-server"
 SERVER_VERSION = os.getenv("SERVER_VERSION", "dev")
-MODEL_NAME = "mnist-12"
+MODEL_NAME = os.getenv("MODEL_NAME", "mnist-12")
+MODEL_PATH = os.getenv("MODEL_PATH", "/srv/mnist-12.onnx")
 MODEL_VERSION = "1"
 MAX_BODY_BYTES = 1024 * 1024
 
 log = logging.getLogger("uvicorn.error")
-model = Model(os.getenv("MODEL_PATH", "/srv/mnist-12.onnx"))
-INPUT = model.inputs[0]
-OUTPUT_NAMES = [output["name"] for output in model.outputs]
+features = CameraFeatures.from_env()
+model: Model | None = None
+
+
+async def load_model() -> None:
+    """Load the model, waiting for the file: a Kubernetes Job may still be writing it."""
+    global model
+    reported = None
+    while model is None:
+        try:
+            model = await asyncio.to_thread(Model, MODEL_PATH)
+            log.info("model %s loaded from %s", MODEL_NAME, MODEL_PATH)
+        except Exception as exc:
+            if repr(exc) != reported:
+                reported = repr(exc)
+                log.warning("model is not available yet: %s", reported)
+            await asyncio.sleep(1)
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    task = asyncio.create_task(load_model())
+    if os.path.exists(MODEL_PATH):
+        # Do not accept connections until a model that is already there is loaded.
+        await asyncio.wait([task], timeout=30)
+    yield
+    task.cancel()
+    await features.close()
 
 
 # --- Schemas -----------------------------------------------------------------
@@ -52,7 +82,7 @@ class RequestInput(BaseModel):
 
 
 class RequestOutput(BaseModel):
-    name: Annotated[str, Field(json_schema_extra={"enum": OUTPUT_NAMES})]
+    name: Annotated[str, Field(json_schema_extra={"enum": [OUTPUT["name"]]})]
     parameters: dict[str, Any] | None = None
 
 
@@ -154,7 +184,11 @@ app = FastAPI(
     title="MNIST Open Inference Protocol server",
     version=SERVER_VERSION,
     redirect_slashes=False,
-    responses={"4XX": {"model": ErrorResponse, "description": "Client error"}},
+    responses={
+        "4XX": {"model": ErrorResponse, "description": "Client error"},
+        503: {"model": ErrorResponse, "description": "Model or feature store unavailable"},
+    },
+    lifespan=lifespan,
 )
 app.add_middleware(BodyLimit)
 
@@ -181,6 +215,17 @@ async def on_invalid_tensor(_: Request, exc: InvalidTensor) -> JSONResponse:
     return error(400, f"input '{INPUT['name']}': {exc}")
 
 
+@app.exception_handler(UnknownCamera)
+async def on_unknown_camera(_: Request, exc: UnknownCamera) -> JSONResponse:
+    return error(400, str(exc))
+
+
+@app.exception_handler(FeatureStoreError)
+async def on_feature_store_error(_: Request, exc: FeatureStoreError) -> JSONResponse:
+    log.warning("feature store: %s", exc)
+    return error(503, "feature store is unavailable")
+
+
 @app.exception_handler(Exception)
 async def on_unexpected_error(_: Request, exc: Exception) -> JSONResponse:
     log.error("unhandled error", exc_info=exc)
@@ -198,6 +243,12 @@ def check_model(model_name: str, model_version: str) -> None:
         raise HTTPException(404, f"version '{model_version}' of '{MODEL_NAME}' not found")
 
 
+def loaded_model() -> Model:
+    if model is None:
+        raise HTTPException(503, f"model '{MODEL_NAME}' is not loaded yet")
+    return model
+
+
 @app.get("/v2/health/live", response_model=Live)
 async def live() -> Any:
     return {"live": True}
@@ -205,7 +256,7 @@ async def live() -> Any:
 
 @app.get("/v2/health/ready", response_model=ServerReady)
 async def ready() -> Any:
-    # The model is loaded at import time, so a serving process is a ready one.
+    loaded_model()
     # The spec text names this field "live"; "ready" is what it means.
     return {"live": True, "ready": True}
 
@@ -217,50 +268,52 @@ async def server_metadata() -> Any:
 
 
 # The version segment is optional in the protocol, hence two routes per handler.
-MODEL_PATH = "/v2/models/{model_name}"
-VERSION_PATH = MODEL_PATH + "/versions/{model_version}"
+MODEL_ROUTE = "/v2/models/{model_name}"
+VERSION_ROUTE = MODEL_ROUTE + "/versions/{model_version}"
 
 
-@app.get(MODEL_PATH, response_model=ModelMetadata)
+@app.get(MODEL_ROUTE, response_model=ModelMetadata)
 async def model_metadata(model_name: ModelName) -> Any:
     return await model_version_metadata(model_name, MODEL_VERSION)
 
 
-@app.get(VERSION_PATH, response_model=ModelMetadata)
+@app.get(VERSION_ROUTE, response_model=ModelMetadata)
 async def model_version_metadata(model_name: ModelName, model_version: ModelVersion) -> Any:
     check_model(model_name, model_version)
     return {
         "name": MODEL_NAME,
         "versions": [MODEL_VERSION],
         "platform": "onnx_onnxv1",
-        "inputs": model.inputs,
-        "outputs": model.outputs,
+        "inputs": [INPUT],
+        "outputs": [OUTPUT],
         "properties": {
             "source": "https://huggingface.co/onnxmodelzoo/mnist-12",
+            "server_version": SERVER_VERSION,
         },
     }
 
 
-@app.get(MODEL_PATH + "/ready", response_model=ModelReady)
+@app.get(MODEL_ROUTE + "/ready", response_model=ModelReady)
 async def model_ready(model_name: ModelName) -> Any:
     return await model_version_ready(model_name, MODEL_VERSION)
 
 
-@app.get(VERSION_PATH + "/ready", response_model=ModelReady)
+@app.get(VERSION_ROUTE + "/ready", response_model=ModelReady)
 async def model_version_ready(model_name: ModelName, model_version: ModelVersion) -> Any:
     check_model(model_name, model_version)
+    loaded_model()
     return {"name": MODEL_NAME, "ready": True}
 
 
 INFER = {"response_model": InferenceResponse, "response_model_exclude_none": True}
 
 
-@app.post(MODEL_PATH + "/infer", **INFER)
+@app.post(MODEL_ROUTE + "/infer", **INFER)
 async def infer(model_name: ModelName, body: InferenceRequest) -> Any:
     return await infer_version(model_name, MODEL_VERSION, body)
 
 
-@app.post(VERSION_PATH + "/infer", **INFER)
+@app.post(VERSION_ROUTE + "/infer", **INFER)
 async def infer_version(
     model_name: ModelName, model_version: ModelVersion, body: InferenceRequest
 ) -> Any:
@@ -270,15 +323,21 @@ async def infer_version(
         if getattr(tensor, field) != INPUT[field]:
             raise InvalidTensor(f"{field} must be {INPUT[field]!r}")
     for output in body.outputs or []:
-        if output.name not in OUTPUT_NAMES:
-            raise HTTPException(400, f"unknown output '{output.name}', expected {OUTPUT_NAMES}")
+        if output.name != OUTPUT["name"]:
+            raise HTTPException(400, f"unknown output '{output.name}', expected {OUTPUT['name']}")
+
+    current = loaded_model()
+    x = current.parse(tensor.data)
+    camera_id = (body.parameters or {}).get("camera_id")
+    if camera_id is not None:
+        x = (await features.get(camera_id)).apply(x)
 
     # Inference is CPU-bound and holds the GIL, so a thread pool would only add
     # overhead; parallelism comes from uvicorn worker processes.
-    result = model.predict(model.parse(tensor.data))
+    result = current.predict(x)
     return {
         "model_name": MODEL_NAME,
         "model_version": MODEL_VERSION,
         "id": body.id,
-        "outputs": [{**model.outputs[0], "data": result.ravel().tolist()}],
+        "outputs": [{**OUTPUT, "data": result.ravel().tolist()}],
     }

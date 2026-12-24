@@ -1,0 +1,63 @@
+# Test feature store: in-memory, seeded at every start.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: inference-redis
+spec:
+  selector:
+    matchLabels:
+      app: inference-redis
+  template:
+    metadata:
+      labels:
+        app: inference-redis
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: redis
+          image: redis:7.4.2-alpine
+          command: [sh, -c, 'exec redis-server --save "" --requirepass "$REDISCLI_AUTH"']
+          ports:
+            - containerPort: 6379
+          env:
+            # redis-cli reads the password from this variable as well.
+            - name: REDISCLI_AUTH
+              valueFrom:
+                secretKeyRef:
+                  name: inference-db
+                  key: password
+          lifecycle:
+            postStart:
+              exec:
+                command:
+                  - sh
+                  - -c
+                  - |
+                    until redis-cli ping | grep -q PONG; do sleep 0.2; done
+                    redis-cli set camera:demo '{"gain": 1, "offset": 0}'
+          readinessProbe:
+            exec:
+              command: [sh, -c, "redis-cli ping | grep -q PONG"]
+            periodSeconds: 2
+          resources:
+            requests: {cpu: 50m, memory: 32Mi}
+            limits: {cpu: 200m, memory: 64Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: inference-redis
+spec:
+  selector:
+    app: inference-redis
+  ports:
+    - port: 6379

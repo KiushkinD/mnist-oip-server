@@ -10,6 +10,9 @@ from onnx.reference import ReferenceEvaluator
 from onnx.reference.op_run import OpRun
 
 DATATYPES = {TensorProto.FLOAT: "FP32"}
+# Known before the weights are available, so the API schema does not depend on them.
+INPUT = {"name": "Input3", "datatype": "FP32", "shape": [1, 1, 28, 28]}
+OUTPUT = {"name": "Plus214_Output_0", "datatype": "FP32", "shape": [1, 10]}
 FP32_MAX = float(np.finfo(np.float32).max)
 
 
@@ -76,15 +79,17 @@ class Model:
         proto = onnx.load(path)
         onnx.checker.check_model(proto)
         weights = {init.name for init in proto.graph.initializer}
-        self.inputs = [_signature(v) for v in proto.graph.input if v.name not in weights]
-        self.outputs = [_signature(v) for v in proto.graph.output]
+        inputs = [_signature(v) for v in proto.graph.input if v.name not in weights]
+        outputs = [_signature(v) for v in proto.graph.output]
+        if (inputs, outputs) != ([INPUT], [OUTPUT]):
+            raise ValueError(f"unexpected model signature: {inputs} -> {outputs}")
         self._session = ReferenceEvaluator(proto, new_ops=[MaxPool])
         self._session_fp64 = ReferenceEvaluator(_to_double(proto), new_ops=[MaxPool])
         # Warm-up doubles as a readiness check: a broken model fails at startup.
-        self.predict(np.zeros(self.inputs[0]["shape"], dtype=np.float32))
+        self.predict(np.zeros(INPUT["shape"], dtype=np.float32))
 
     def parse(self, data: list[Any]) -> np.ndarray:
-        shape = self.inputs[0]["shape"]
+        shape = INPUT["shape"]
         flat = _flatten(data, shape)
         # `type(...)` rather than isinstance: bool is a subclass of int.
         if not set(map(type, flat)) <= {int, float}:
@@ -99,7 +104,7 @@ class Model:
         return array.astype(np.float32).reshape(shape)
 
     def predict(self, x: np.ndarray) -> np.ndarray:
-        name = self.inputs[0]["name"]
+        name = INPUT["name"]
         with np.errstate(over="ignore", invalid="ignore"):
             result = self._session.run(None, {name: x})[0]
             if not np.isfinite(result).all():

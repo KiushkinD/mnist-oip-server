@@ -1,0 +1,10 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: inference-data
+spec:
+  # Enough for replicas on one node; a multi-node cluster needs ReadWriteMany.
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 100Mi

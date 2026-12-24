@@ -5,3 +5,4 @@ __pycache__/
 *.onnx
 sbom.json
 .schemathesis/
+hw2-*.json

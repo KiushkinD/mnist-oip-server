@@ -193,3 +193,7 @@ def test_method_not_allowed(client):
     response = client.get(MODEL + "/infer")
     assert_error(response, 405)
     assert response.headers["allow"] == "POST"
+
+
+def test_camera_id_without_feature_store(client):
+    assert_error(client.post(MODEL + "/infer", json={**body(), "parameters": {"camera_id": "x"}}))

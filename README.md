@@ -41,11 +41,56 @@ python3 -c 'import json; print(json.dumps({"id": "42", "inputs": [{"name": "Inpu
 Ошибки возвращаются как `{"error": "..."}`: 400 — неверный запрос, 404 — нет модели или версии,
 413 — тело больше 1 МиБ. Схема OpenAPI: `/openapi.json`.
 
+## Kubernetes
+
+Манифесты лежат в [k8s/](k8s). Нужны StorageClass с динамическими томами и metrics-server (для HPA).
+
+```sh
+kubectl apply -f k8s/
+kubectl wait --for=condition=complete job/model-download --timeout=5m
+kubectl rollout status deployment/inference
+kubectl port-forward service/inference 8080:8080 &
+curl localhost:8080/v2/models/mnist-12
+curl localhost:8080/v2/models/mnist-12/infer -H 'Content-Type: application/json' -d @examples/request.json
+```
+
+- **Модель.** Job `model-download` скачивает файл с Hugging Face на PVC `inference-data`, сверяет SHA-256
+  и только потом переименовывает в `MODEL_PATH`. Реплики монтируют том в режиме `readOnly`.
+- **Конфигурация.** `MODEL_NAME` и `MODEL_PATH` приходят из ConfigMap `inference-config`. После изменения
+  нужен `kubectl rollout restart deployment/inference`.
+- **Пробы.** `/v2/health/ready` отвечает 503, пока модель не загружена. `/v2/health/live` от модели
+  не зависит: перезапуск не ускорит её появление.
+- **HPA.** От 2 до 3 реплик, цель — 60% CPU от `requests`.
+- **Ограничение.** PVC имеет режим `ReadWriteOnce`, поэтому реплики должны быть на одном узле.
+  Для нескольких узлов нужен `ReadWriteMany`.
+
+Обновление и откат, версия видна в `properties.server_version` метаданных модели:
+
+```sh
+kubectl set image deployment/inference inference=ghcr.io/kiushkind/mnist-oip-server:2.1.0
+kubectl rollout undo deployment/inference
+```
+
+### База признаков
+
+В тестовом Redis хранится калибровка камеры: ключ `camera:<id>`, значение `{"gain": 1, "offset": 0}`.
+Если в запросе есть `parameters.camera_id`, пиксели перед инференсом пересчитываются как
+`gain * x + offset`. Адрес и пароль приходят из Secret `inference-db`; пароль в репозитории тестовый.
+
+```sh
+curl localhost:8080/v2/models/mnist-12/infer -H 'Content-Type: application/json' -d @examples/request-features.json
+kubectl exec deployment/inference-redis -- redis-cli set camera:demo '{"gain": -1, "offset": 1}'
+# тот же запрос теперь возвращает другие логиты
+```
+
+Нет признаков для камеры — ответ 400, база недоступна — 503. Запросы без `camera_id` от базы не зависят.
+
 ## Проверки и CI/CD
 
 [Пайплайн](.github/workflows/ci.yml) собирает образ, запускает его с лимитами 4 CPU / 16 ГБ, прогоняет
 тесты контракта и fuzzing по OpenAPI (Schemathesis), сверяет пакеты из SBOM с `requirements.txt`.
 После этого образ для amd64 и arm64 публикуется в GHCR, размер каждого проверяется (< 1 ГБ).
+Тег `vX.Y.Z` в git создаёт образ `X.Y.Z`. Тег `latest` указывает на образ из ДЗ1.
 
 Нагрузочное тестирование: [отчёт](loadtest/REPORT.md).
 
