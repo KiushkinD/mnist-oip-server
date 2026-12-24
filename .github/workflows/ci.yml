@@ -1,0 +1,111 @@
+name: build-test-publish
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/mnist-oip-server
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Build image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          load: true
+          tags: candidate
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Start server with the grader's limits (4 CPU, 16 GB)
+        run: |
+          docker run -d --name server --cpus 4 --memory 16g -p 8080:8080 candidate
+          timeout 60 sh -c 'until curl -sf localhost:8080/v2/health/ready; do sleep 1; done'
+
+      - name: Contract tests
+        run: uv run --no-project --with pytest,httpx pytest -q tests
+
+      - name: Fuzzing by OpenAPI schema
+        run: |
+          uvx schemathesis@4.36.5 run http://localhost:8080/openapi.json \
+            --checks not_a_server_error,status_code_conformance,content_type_conformance,response_schema_conformance \
+            --max-examples 100
+
+      - name: Server log must have no unhandled errors
+        if: always()
+        run: |
+          docker logs server
+          ! docker logs server 2>&1 | grep -E "unhandled error|Traceback"
+
+      - name: SBOM
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+            anchore/syft:latest docker:candidate -o syft-json > sbom.json
+
+      - name: Python packages in the image must match requirements.txt
+        run: python3 scripts/check_sbom.py sbom.json requirements.txt
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sbom
+          path: sbom.json
+
+  publish:
+    needs: test
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=semver,pattern={{version}}
+            type=sha
+      - id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          sbom: true
+          build-args: SERVER_VERSION=${{ steps.meta.outputs.version }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+
+      - name: Compressed size per platform must be under 1 GB
+        run: |
+          for arch in amd64 arm64; do
+            digest=$(docker buildx imagetools inspect --raw "$IMAGE@$DIGEST" \
+              | jq -r --arg a "$arch" '.manifests[] | select(.platform.architecture == $a) | .digest')
+            size=$(docker buildx imagetools inspect --raw "$IMAGE@$digest" | jq '[.layers[].size] | add')
+            echo "$arch: $((size / 1000000)) MB" | tee -a "$GITHUB_STEP_SUMMARY"
+            test "$size" -lt 1000000000
+          done
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
