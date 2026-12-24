@@ -99,7 +99,9 @@ jobs:
           cache-from: type=gha
 
       - name: Compressed size per platform must be under 1 GB
+        shell: bash # enables pipefail
         run: |
+          IMAGE=${IMAGE,,} # registry names are lowercase, the owner name may not be
           for arch in amd64 arm64; do
             digest=$(docker buildx imagetools inspect --raw "$IMAGE@$DIGEST" \
               | jq -r --arg a "$arch" '.manifests[] | select(.platform.architecture == $a) | .digest')
