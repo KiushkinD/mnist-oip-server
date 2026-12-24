@@ -4,3 +4,4 @@ __pycache__/
 .hypothesis/
 *.onnx
 sbom.json
+.schemathesis/
